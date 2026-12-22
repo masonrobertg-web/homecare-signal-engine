@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -86,6 +87,16 @@ def report(message):
             print(message, file=f)
 
 
+def gather(request, wait, day):
+    for attempt in range(2):
+        if attempt:
+            wait(60)
+        batches = request()
+        if any(0 <= (day - date).days <= 90 for batch, _ in batches for _, date in batch):
+            return batches
+    return []
+
+
 def main():
     key = os.environ.pop('STATE_KEY').encode()
     queries = json.loads(base64.b64decode(os.environ.pop('FEED_CONFIG'), validate=True))
@@ -96,7 +107,7 @@ def main():
     prior = {} if cold else restore(STATE.read_text(), key)
     day = dt.datetime.now(dt.timezone.utc).date()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        batches = list(pool.map(collect, queries))
+        batches = gather(lambda: list(pool.map(collect, queries)), time.sleep, day)
     rows = [row for batch, _ in batches for row in batch]
     if not any(0 <= (day - date).days <= 90 for _, date in rows):
         report('No usable coverage. Previous state retained.')

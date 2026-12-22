@@ -11,6 +11,19 @@ class ReviewTests(unittest.TestCase):
     def check(self, rows, prior=None):
         return analyse(rows, DAY, prior or {}, KEY)
 
+    def test_retry_only_if_no_eligible_rows(self):
+        from scanner import gather
+        from unittest.mock import Mock
+        good = [([('Example', DAY)], False)]
+        empty = [([], True)]
+        wait = Mock()
+        request = Mock(side_effect=[empty, good])
+        self.assertEqual(gather(request, wait, DAY), good)
+        wait.assert_called_once_with(60)
+        self.assertEqual(gather(lambda: good + empty, wait, DAY), good + empty)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual(gather(lambda: empty, wait, DAY), [])
+
     def test_duplicate_across_feeds(self):
         state, new = self.check([('Example story', DAY), (' EXAMPLE   Story ', DAY)])
         self.assertEqual(len(new), 1)

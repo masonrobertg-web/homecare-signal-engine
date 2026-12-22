@@ -4,7 +4,7 @@
 
 What changed in UK homecare since the previous scan? This repository runs the **provider news** component of an independent prospecting project. A headline is a reason to investigate, not a qualified sales lead.
 
-[Inspect a run](../../actions/workflows/news.yml) · [Read the scanner](scanner.py) · [Check the tests](test_scanner.py) · [Workflow](.github/workflows/news.yml)
+[Inspect a run](https://github.com/masonrobertg-web/homecare-signal-engine/actions/workflows/news.yml) · [Read the scanner](scanner.py) · [Check the tests](test_scanner.py) · [Workflow](.github/workflows/news.yml)
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ Weekdays at **06:17 UTC** is the requested GitHub Actions schedule, not a delive
 | Same headline with different spacing or case | Suppress the repeat within the publication window. |
 | Different headlines about one transaction | Keep separate until a reviewer confirms the event and operator. |
 | Empty or degraded feed alongside usable data | Warn about partial coverage. |
-| No eligible items, invalid state or failed replay | Fail the job before saving a replacement cache. |
+| No eligible items, invalid state or failed replay | Retry an empty collection once after 60 seconds. If still empty, fail without replacing the cache. Integrity and replay failures stop immediately. |
 
 **Example decision:** a branch opening and a transfer of registration can look similar. Check the original announcement, service address, previous operator and effective date before attributing expansion. The monitor does not make this judgement.
 
