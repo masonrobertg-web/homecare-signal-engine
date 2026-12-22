@@ -24,8 +24,11 @@ Weekdays at **06:17 UTC** is the requested GitHub Actions schedule, not a delive
 | No cache or cache evicted | Establish a baseline. Do not interpret the backlog as new events. |
 | Same headline with different spacing or case | Suppress the repeat within the publication window. |
 | Different headlines about one transaction | Keep separate until a reviewer confirms the event and operator. |
-| Empty or degraded feed alongside usable data | Warn about partial coverage. |
-| No eligible items, invalid state or failed replay | Retry an empty collection once after 60 seconds. If still empty, fail without replacing the cache. Integrity and replay failures stop immediately. |
+| Valid RSS with no items | Quiet, not a network failure. All quiet is a successful check, not evidence of no events. |
+| Transport error, timeout or 5xx | Retry that feed once after ten seconds. Defer 429 until a future run. |
+| Stale, invalid or unavailable feeds | Warn if coverage is partial. Retain usable items, never future dates. |
+| Fewer than half usable, or no eligible items unless all quiet | Fail without updating state. A usable feed is quiet or supplies eligible items. |
+| Invalid cache or failed replay | Stop immediately without saving. |
 
 **Example decision:** a branch opening and a transfer of registration can look similar. Check the original announcement, service address, previous operator and effective date before attributing expansion. The monitor does not make this judgement.
 

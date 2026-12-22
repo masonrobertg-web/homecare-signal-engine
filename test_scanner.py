@@ -11,18 +11,34 @@ class ReviewTests(unittest.TestCase):
     def check(self, rows, prior=None):
         return analyse(rows, DAY, prior or {}, KEY)
 
-    def test_retry_only_if_no_eligible_rows(self):
-        from scanner import gather
+    def test_retry_is_local(self):
+        from scanner import collect
         from unittest.mock import Mock
-        good = [([('Example', DAY)], False)]
-        empty = [([], True)]
         wait = Mock()
-        request = Mock(side_effect=[empty, good])
-        self.assertEqual(gather(request, wait, DAY), good)
-        wait.assert_called_once_with(60)
-        self.assertEqual(gather(lambda: good + empty, wait, DAY), good + empty)
-        self.assertEqual(wait.call_count, 1)
-        self.assertEqual(gather(lambda: empty, wait, DAY), [])
+        quiet = b'<rss><channel/></rss>'
+        request = Mock(side_effect=[(503, b''), (200, quiet)])
+        self.assertEqual(collect('test', DAY, request, wait).status, 'quiet')
+        wait.assert_called_once_with(10)
+        self.assertEqual(request.call_count, 2)
+        for code, label in [(429, 'rate limit'), (403, 'HTTP error'), (200, 'invalid RSS')]:
+            request = Mock(return_value=(code, b'oops'))
+            self.assertEqual(collect('test', DAY, request, wait).status, label)
+            request.assert_called_once()
+
+    def test_coverage(self):
+        from scanner import Batch, health
+        for labels, expected in [('quiet', 'quiet'), ('quiet,timeout', 'failed'),
+                                 ('ok,quiet', 'complete'), ('ok,stale', 'partial'),
+                                 ('ok,timeout,timeout', 'failed')]:
+            batches = [Batch(x, [1] if x == 'ok' else []) for x in labels.split(',')]
+            self.assertEqual(health(batches), expected)
+
+    def test_stale_and_invalid(self):
+        from scanner import collect
+        xml = b'<rss><channel><item><title>X</title><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item></channel></rss>'
+        self.assertEqual(collect('test', DAY, lambda _: (200, xml)).status, 'stale')
+        bad = b'<rss><channel><item/></channel></rss>'
+        self.assertEqual(collect('test', DAY, lambda _: (200, bad)).status, 'malformed items')
 
     def test_duplicate_across_feeds(self):
         state, new = self.check([('Example story', DAY), (' EXAMPLE   Story ', DAY)])

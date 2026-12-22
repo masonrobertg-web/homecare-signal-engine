@@ -11,15 +11,17 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from typing import NamedTuple
 
 STATE = Path('.state/seen.json')
 
 
-def parse(body):
+def articles(body):
     if len(body) > 4_000_000 or b'<!DOCTYPE' in body.upper() or b'\0' in body:
         raise ValueError('Unsafe response')
-    channel = ET.fromstring(body.decode('utf8')).find('channel')
+    root = ET.fromstring(body.decode('utf8'))
+    channel = root.find('channel') if root.tag == 'rss' else None
     if channel is None:
         raise ValueError('Missing channel')
     rows, incomplete = [], False
@@ -29,23 +31,82 @@ def parse(body):
             date = parsedate_to_datetime(item.findtext('pubDate') or '')
             if not title or not date.tzinfo:
                 raise ValueError('Missing title or zone')
-            rows.append((title, date.astimezone(dt.timezone.utc).date()))
+            link = (item.findtext('link') or '').strip()
+            parts = urlsplit(link)
+            if parts.scheme != 'https' or parts.netloc != 'news.google.com':
+                link = ''
+            rows.append((title, date.astimezone(dt.timezone.utc).date(), link,
+                         (item.findtext('source') or '').strip()))
         except (ValueError, TypeError, IndexError, OverflowError):
             incomplete = True
     return rows, incomplete
 
 
-def collect(query):
+def parse(body):
+    rows, bad = articles(body)
+    return [row[:2] for row in rows], bad
+
+
+class Batch(NamedTuple):
+    status: str
+    rows: list
+    retried: bool = False
+
+
+def fetch(query):
     params = urlencode(dict(q=query + ' when:90d', hl='en-GB', gl='GB', ceid='GB:en'))
     try:
-        body = subprocess.check_output([
-            '/usr/bin/curl', '-q', '-gfs', '--proto', '=https', '--max-time', '20',
-            '--retry', '1', '--retry-max-time', '25', '--max-filesize', '4000000',
+        result = subprocess.run([
+            '/usr/bin/curl', '-q', '-gs', '--proto', '=https', '--max-time', '20',
+            '--max-filesize', '4000000', '-w', '%{http_code}',
             '--url', 'https://news.google.com/rss/search?' + params],
-            timeout=46, env={}, stderr=subprocess.DEVNULL)
-        return parse(body)
-    except (OSError, subprocess.SubprocessError, ValueError, ET.ParseError):
-        return [], True
+            timeout=25, env={}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            return (408 if result.returncode == 28 else 0), b''
+        return int(result.stdout[-3:]), result.stdout[:-3]
+    except subprocess.TimeoutExpired:
+        return 408, b''
+    except (OSError, ValueError):
+        return 0, b''
+
+
+def collect(query, day, request=fetch, wait=time.sleep):
+    code, body = request(query)
+    retry = code in (0, 408) or 500 <= code < 600
+    if retry:
+        wait(10)
+        code, body = request(query)
+    if code != 200:
+        status = {0: 'transport', 408: 'timeout', 429: 'rate limit'}.get(code, 'HTTP error')
+        return Batch(status, [], retry)
+    try:
+        rows, bad = articles(body)
+    except (ValueError, ET.ParseError, LookupError):
+        return Batch('invalid RSS', [], retry)
+    valid = [row for row in rows if 0 <= (day - row[1]).days <= 90]
+    if bad or any(row[1] > day for row in rows):
+        status = 'malformed items'
+    elif valid:
+        status = 'ok'
+    else:
+        status = 'stale' if rows else 'quiet'
+    return Batch(status, valid, retry)
+
+
+def health(batches):
+    if not batches:
+        return 'failed'
+    if all(b.status == 'quiet' for b in batches):
+        return 'quiet'
+    usable = sum(bool(b.rows) or b.status == 'quiet' for b in batches)
+    if not any(b.rows for b in batches) or usable * 2 < len(batches):
+        return 'failed'
+    return 'complete' if all(b.status in ('ok', 'quiet') for b in batches) else 'partial'
+
+
+def gather(queries, day):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(lambda query: collect(query, day), queries))
 
 
 def analyse(rows, day, prior, key):
@@ -87,16 +148,6 @@ def report(message):
             print(message, file=f)
 
 
-def gather(request, wait, day):
-    for attempt in range(2):
-        if attempt:
-            wait(60)
-        batches = request()
-        if any(0 <= (day - date).days <= 90 for batch, _ in batches for _, date in batch):
-            return batches
-    return []
-
-
 def main():
     key = os.environ.pop('STATE_KEY').encode()
     queries = json.loads(base64.b64decode(os.environ.pop('FEED_CONFIG'), validate=True))
@@ -106,12 +157,16 @@ def main():
     cold = not STATE.exists()
     prior = {} if cold else restore(STATE.read_text(), key)
     day = dt.datetime.now(dt.timezone.utc).date()
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        batches = gather(lambda: list(pool.map(collect, queries)), time.sleep, day)
-    rows = [row for batch, _ in batches for row in batch]
-    if not any(0 <= (day - date).days <= 90 for _, date in rows):
-        report('No usable coverage. Previous state retained.')
+    batches = gather(queries, day)
+    coverage = health(batches)
+    report('### UK homecare · provider news')
+    report('- Coverage: ' + coverage)
+    report('- Feed conditions: ' + ', '.join(sorted({b.status for b in batches})))
+    report('- Transient retry: ' + ('used' if any(b.retried for b in batches) else 'not required'))
+    if coverage == 'failed':
+        report('Insufficient coverage. Previous state retained.')
         return 1
+    rows = [row[:2] for batch in batches for row in batch.rows]
     state, new = analyse(rows, day, prior, key)
     if analyse(rows, day, state, key) != (state, []):
         raise RuntimeError('Replay failed')
@@ -121,13 +176,10 @@ def main():
     tmp.replace(STATE)
     if '--review' in sys.argv and not os.getenv('CI'):
         Path('.state/review.json').write_text(json.dumps(new, ensure_ascii=False))
-    partial = any(not batch or bad for batch, bad in batches)
-    report('### UK homecare · provider news')
-    report('- Coverage: partial (empty or incomplete response)' if partial else '- Coverage: all configured feeds returned valid items')
     report('- State: fresh baseline' if cold else '- State: previous scan restored and authenticated')
     report('- Replay: passed, no duplicate reviews')
     report('- Provider attribution requires human review. No CRM writes.')
-    if partial:
+    if coverage == 'partial':
         print('::warning::Partial coverage; do not treat missing data as absence of events.')
     return 0
 
