@@ -1,0 +1,35 @@
+name: Homecare news
+on:
+  schedule:
+    - cron: '17 6 * * 1-5'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: weekday-news
+  cancel-in-progress: false
+jobs:
+  monitor:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test processing contracts offline
+        run: python3 -B -m unittest -v
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .state/seen.json
+          key: seen-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: seen-v1-
+      - name: Collect, screen and replay
+        env:
+          FEED_CONFIG: ${{ secrets.FEED_CONFIG }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: python3 -IB scanner.py
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .state/seen.json
+          key: seen-v1-${{ github.run_id }}-${{ github.run_attempt }}
